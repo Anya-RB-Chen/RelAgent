@@ -1,105 +1,174 @@
 # RelAgent
 
-Multi-agent framework for **molecular relationship grounding**: map (SMILES, caption) → substructures + relationships.
+RelAgent is a standalone repository for molecular relationship grounding from `(SMILES, caption)` to an instance-level graph.
 
-![](figure/baseline.png)
+## Method Summary
 
-**Pipeline:** Entity Extraction (EE) → Localization → Ontology/context → Relationship Reasoning (REL) → Selection → Evaluation.
+```mermaid
+flowchart LR
+  inputData[SMILESAndCaption] --> eeAgent[EntityExtractor]
+  eeAgent --> bonPool[BoNCandidates]
+  bonPool --> vLoc[VerifierLoc]
+  vLoc --> vRel[VerifierRel]
+  vRel --> relAgent[RelationshipReasoner]
+  relAgent --> selector[OutputSelector]
+  selector --> outputGraph[GroundedGraph]
+```
 
----
+Paper symbols and released implementation mapping:
 
-## Table of Contents
+- `V_LOC` (paper formalism): verifier over localized candidates.
+- `V_LOC` (released code): semantic mention check + RDKit validity + RDKit localization filter/scoring in `relagent/verifiers.py`.
+- `V_REL` (paper formalism): verifier over relation candidates.
+- `V_REL` (released code): relationship-context coverage scorer built from ontology/RDKit evidence in `relagent/verifiers.py`.
 
-- [Overview](#relagent)
-- [Setup](#setup)
-- [Usage](#usage)
-  - [End-to-End Example](#end-to-end-one-molecule--graph-needs-vllm)
-  - [Evaluation Mode](#evaluate-precomputed-ee--rel-outputs)
-  - [Prompt Building](#build-rel-prompts-from-ee-outputs-no-llm)
-  - [Synthetic Sanity Check](#synthetic-sanity-check)
-- [Outputs](#outputs)
-- [Layout](#layout)
-- [Data](#data)
+Released default selector is `verifier_score` (combined verifier signal). Ablation/debug selectors (`first`, `majority_voting`, `random`) are retained.
 
----
+## Installation
 
-## Setup
+Core install (evaluation, prompt building, tests):
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Requires: `rdkit`, `networkx`, `rdflib`, `tqdm`. For E2E runs add `vllm` (GPU).
-
----
-
-## Usage
-
-### End-to-End (one molecule → graph; needs vLLM):
-
-**Single model** (same for EE and REL):
+Optional installs:
 
 ```bash
-python run_baseline.py --run_e2e --smiles "CC1=CC=CC=C1" --caption "Benzene ring" --model meta-llama/Llama-3.2-1B-Instruct
+pip install -r requirements-inference.txt   # vLLM inference
+pip install -r requirements-train.txt       # LoRA training
 ```
 
-**Separate models** (different fine-tuned models for EE and REL):
+## Prerequisites For Model Inference
+
+- Hugging Face account with access to Llama 3.1 models.
+- For checkpoint-based inference, expected model IDs:
+  - `Anya-RB-Chen/MolAgent-EE-Llama-3.1-8B-Instruct-SFT`
+  - `Anya-RB-Chen/MolAgent-REL-Llama-3.1-8B-Instruct-SFT`
+- If those IDs are not yet published, pass local model paths with `--ee_model` and `--rel_model`.
+
+## Quick Start
+
+Run end-to-end (BoN default path):
 
 ```bash
-python run_baseline.py --run_e2e --smiles "CC1=CC=CC=C1" --caption "Benzene ring" \
-  --ee_model path/to/ee_finetuned_model --rel_model path/to/rel_finetuned_model
+python run_baseline.py --run_e2e \
+  --smiles "c1ccccc1" \
+  --caption "Benzene ring" \
+  --model meta-llama/Llama-3.1-8B-Instruct \
+  --n_ee_samples 16 \
+  --e2e_policy verifier_score \
+  --e2e_out outputs/example/graph.json
 ```
 
-Optional: `--n_ee_samples N`, `--e2e_policy first|majority_voting|random`, `--e2e_out path/to/graph.json`, `--molgenie_dir data/molgenie`.
-
-### Evaluate (precomputed EE + REL outputs):
+Use dedicated EE/REL checkpoints:
 
 ```bash
-python run_baseline.py --test_data data/molground/molground_test.json \
-  --rel_outputs path/to/rel_outputs.json --output_dir outputs/my_run --policy first
+python run_baseline.py --run_e2e \
+  --smiles "c1ccccc1" \
+  --caption "Benzene ring" \
+  --ee_model Anya-RB-Chen/MolAgent-EE-Llama-3.1-8B-Instruct-SFT \
+  --rel_model Anya-RB-Chen/MolAgent-REL-Llama-3.1-8B-Instruct-SFT
 ```
 
-### Build REL prompts from EE outputs (no LLM):
+## Prompt Building (BoN-Slot Aligned)
 
 ```bash
-python run_baseline.py --test_data data/molground/molground_test.json \
-  --ee_outputs path/to/ee_outputs.json --build_prompts_only --prompts_out outputs/prompts.json
+python run_baseline.py \
+  --test_data data/molground/molground_test.json \
+  --ee_outputs path/to/ee_outputs.json \
+  --build_prompts_only \
+  --prompts_out outputs/prompts.json \
+  --verifier_log_out outputs/verifier_diagnostics.json
 ```
 
-### Synthetic sanity check:
+`prompts.json` preserves BoN candidate slots (including `null` prompts) and includes `valid_prompt_indices` so REL outputs can be mapped back without index drift.
+
+Use `--dynamic_sparql` for per-pair template-instantiated SPARQL. Default behavior uses cached relationship dictionaries for speed and falls back to RDKit topology when ontology resources are unavailable.
+
+## Evaluation
+
+```bash
+python run_baseline.py \
+  --test_data data/molground/molground_test.json \
+  --rel_outputs path/to/rel_outputs.json \
+  --output_dir outputs/eval \
+  --policy verifier_score
+```
+
+Selection policies:
+
+```text
+first, majority_voting, random, verifier_score, most_relation_retrieved,
+least_failed_localization, longest_relationship_pairs, similarity_based
+```
+
+Note: `similarity_based` requires external `similarity_scores` metadata in `rel_outputs`; otherwise it falls back to verifier-driven ranking.
+
+## Training
+
+Put SFT files in `data/sft/`:
+
+- `ee_sft_train.json`, `ee_sft_val.json`
+- `rel_sft_train.json`, `rel_sft_val.json`
+
+Each file is a JSON list of `{instruction, input, output}` records.
+
+Train EE:
+
+```bash
+python scripts/train_sft.py --config configs/train_ee_llama31_8b_lora.yaml --seed 42
+```
+
+Train REL:
+
+```bash
+python scripts/train_sft.py --config configs/train_rel_llama31_8b_lora.yaml --seed 42
+```
+
+Push adapter checkpoints:
+
+```bash
+python scripts/train_sft.py --config configs/train_ee_llama31_8b_lora.yaml --push_to_hub
+```
+
+## Data And Paths
+
+- Included example/test data: `data/molground/molground_test.json`.
+- Optional ontology resources:
+  - `data/molgenie/molgenie_all_mols.pkl`
+  - `data/molgenie/molgenie_all_nodes_dict.pkl`
+- Environment overrides:
+  - `RELAGENT_DATA_DIR`
+  - `RELAGENT_OUTPUT_DIR`
+
+## Testing
+
+```bash
+pytest tests/
+```
+
+Synthetic smoke test:
 
 ```bash
 python scripts/generate_synthetic_outputs.py --max_samples 10 --out_dir outputs/synthetic
-python run_baseline.py --rel_outputs outputs/synthetic/rel_outputs.json --output_dir outputs/synthetic/run
+python run_baseline.py --test_data data/molground/molground_test.json --rel_outputs outputs/synthetic/rel_outputs.json --output_dir outputs/synthetic/run
 ```
 
----
+## Repository Layout
 
-## Outputs
+```text
+run_baseline.py              CLI for e2e, prompt building, and evaluation
+relagent/verifiers.py        V_LOC and V_REL implementations
+relagent/selection.py        Best-of-N and ablation selection policies
+relagent/pipeline.py         EE -> verifier -> REL orchestration
+relagent/ontology.py         MolSubOnto context building
+relagent/MolSubOnto.py       RDF graph and SPARQL helpers
+scripts/train_sft.py         LoRA SFT entrypoint
+configs/                     Training configs
+tests/                       Regression tests
+```
 
-Each run writes to one directory. **`run_summary.json`** = config, status, and summary; **`run.log`** = short log. Other files: `metrics.json`, `predictions.json`, `per_sample.json`, `selected.json` (evaluate); `graph.json` (e2e); `prompts.json` (build-prompts).
+## Citation
 
----
-
-## Layout
-
-| Path                   | Role                                                  |
-|------------------------|-------------------------------------------------------|
-| `run_baseline.py`      | CLI: e2e / evaluate / build_prompts_only              |
-| `relagent/llm.py`      | vLLM: EE + REL generation                             |
-| `relagent/pipeline.py` | Data load, prompts, `run_end_to_end()`                |
-| `relagent/evaluation.py` | CNER, Grounding (exact + IoU), Relationships        |
-| `relagent/localizer.py`| RDKit localization + relationship context             |
-| `relagent/ontology.py` | MolGenie ontology (optional)                          |
-| `relagent/run_recorder.py` | `run_summary.json`, `run.log`                    |
-| `data/molground/`      | Test/val data (id, smiles, caption, ground_truth)     |
-
-Optional: `data/molgenie/` (MolGenie pickles) for ontology-based context.
-
----
-
-## Data
-
-**Examples on GitHub.** This repository includes small data examples under `data/molground/` so you can run the baseline and check the format (e.g. `molground_test.json` with `id`, `smiles`, `caption`, `ground_truth`).
-
-**Full dataset.** The full MolGround dataset is not included in the repo. To obtain it, please send a request and complete the provided agreement form. The full dataset is **free for non-commercial / academic research use**
+If you use RelAgent or MolGround, please cite the accompanying Bioinformatics paper.

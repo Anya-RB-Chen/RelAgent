@@ -67,7 +67,13 @@ def main():
         json.dump(rel_outputs, f, indent=2)
     print(f"Wrote {len(ee_outputs)} EE outputs to {ee_path}")
     print(f"Wrote {len(rel_outputs)} REL outputs to {rel_path}")
-    print(f"Run: python run_baseline.py --ee_outputs {ee_path} --rel_outputs {rel_path} --output_dir {args.out_dir}/eval")
+    print(
+        "Run: python run_baseline.py "
+        f"--test_data {args.test_data} "
+        f"--rel_outputs {rel_path} "
+        f"--output_dir {args.out_dir}/eval "
+        "--policy first"
+    )
 
 
 if __name__ == "__main__":

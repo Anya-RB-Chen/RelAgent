@@ -427,7 +427,7 @@ class MolSubOntoInstance:
                     return "Fusion"
 
         # If none of the above, return "Others"
-        return None
+        return "Others"
 
     def check_bond_between_substructures(self, mol, indices_a, indices_b):
         """
@@ -535,9 +535,7 @@ class MolSubOntoInstance:
             self.ontology.add((instance_uri, self.base_ns['indices'], indices_literal))
         
         # Define relationship properties
-        relationships = ['BondAttachment', 'AtomAttachment', 'Containment', 'Fusion']
-        if include_others:
-            relationships.append('Others')
+        relationships = ['BondAttachment', 'AtomAttachment', 'Containment', 'Fusion', 'Others']
         for rel in relationships:
             rel_uri = self.base_ns[rel]
             self.ontology.add((rel_uri, RDF.type, OWL.ObjectProperty))
@@ -644,8 +642,58 @@ def get_all_instances_and_relationships(ontology):
 
     return instances, relationships
 
+
+def query_rel_between_indices(molonto, indices_a, indices_b):
+    """
+    Query a per-molecule ontology for one localized entity pair.
+
+    This is the template-instantiated SPARQL path used by V_REL. `molonto` may be
+    a MolSubOntoInstance/MolSubOnto object with `query_ontology` or a raw
+    rdflib.Graph with `query`.
+    """
+    indices_a_str = _indices_to_string(indices_a)
+    indices_b_str = _indices_to_string(indices_b)
+    query = """
+PREFIX chem: <http://example.org/chemistry#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT ?relationshipLabel
+WHERE {{
+  ?subAInstance chem:indices ?indicesA .
+  FILTER(?indicesA = "{indices_a_str}") .
+
+  ?subBInstance chem:indices ?indicesB .
+  FILTER(?indicesB = "{indices_b_str}") .
+
+  ?subAInstance ?relationship ?subBInstance .
+  ?relationship rdfs:label ?relationshipLabel .
+}}
+"""
+    formatted = query.format(indices_a_str=indices_a_str, indices_b_str=indices_b_str)
+    if hasattr(molonto, "query_ontology"):
+        results = molonto.query_ontology(formatted)
+    else:
+        results = molonto.query(formatted)
+    return [{"relationshipLabel": row["relationshipLabel"]} for row in results]
+
+
+def find_relationship_dynamic(molonto, indices_a, indices_b):
+    """Return the first relationship label for either pair direction."""
+    for left, right in ((indices_a, indices_b), (indices_b, indices_a)):
+        results = query_rel_between_indices(molonto, left, right)
+        if results:
+            return str(results[0]["relationshipLabel"])
+    return None
+
+
 def find_relationship(relationships_dict, indices_a, indices_b):
     rel_label1 = relationships_dict.get((indices_a, indices_b))
     rel_label2 = relationships_dict.get((indices_b, indices_a))
     rel_label = rel_label1 if rel_label1 else rel_label2
     return rel_label
+
+
+def _indices_to_string(indices):
+    if isinstance(indices, str):
+        return indices
+    return ",".join(map(str, sorted(indices)))

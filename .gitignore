@@ -1,5 +1,7 @@
 # Run outputs (run_baseline.py, scripts/generate_synthetic_outputs.py)
 outputs/
+run.log
+run_summary.json
 
 # Python
 __pycache__/
@@ -10,7 +12,14 @@ dist/
 build/
 
 # IDE
+.DS_Store
 .idea/
 .vscode/
 *.swp
 *.swo
+
+# Optional large local resources (download externally)
+data/molgenie/
+data/molonto/*.pickle
+data/molonto/*.pkl
+data/sft/*.json

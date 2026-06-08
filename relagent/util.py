@@ -45,7 +45,15 @@ def parse_ee_output(output_text: str) -> list:
     if obj is None:
         return None
     if isinstance(obj, list):
-        return [{"name": x.get("name") or x.get("Name"), "smiles": x.get("smiles") or x.get("SMILES")} for x in obj]
+        parsed = []
+        for item in obj:
+            if not isinstance(item, dict):
+                continue
+            parsed.append({
+                "name": item.get("name") or item.get("Name"),
+                "smiles": item.get("smiles") or item.get("SMILES"),
+            })
+        return parsed
     return None
 
 

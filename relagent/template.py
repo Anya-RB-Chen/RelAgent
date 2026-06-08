@@ -1,4 +1,5 @@
-EE_TEMPLATE = """You are a chemistry expert. Given a caption and SMILES of a molecule, please extract its mentioned chemical entities from the caption where these entities exists in the given molecule, and output the chemical name with its SMILES. 
+EE_TEMPLATE = """You are a chemistry expert. Given a caption and SMILES of a molecule, please extract its mentioned chemical entities from the caption where these entities exists in the given molecule, and output the chemical name with its SMILES.
+The extracted entity must satisfy two constraints: (1) semantic relevance: the chemical name is explicitly mentioned in the caption; (2) RDKit validity/locality: the entity SMILES is chemically valid and is a substructure of the input molecule.
 You should output the entities and their SMILESs into JSON format. If one entity is mentioned in the caption multiple times, you should output only one time.
 
 ## Example

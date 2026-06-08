@@ -18,6 +18,7 @@ ARTIFACTS = {
     "selected": "selected.json",
     "graph": "graph.json",
     "prompts": "prompts.json",
+    "verifier_diagnostics": "verifier_diagnostics.json",
 }
 
 

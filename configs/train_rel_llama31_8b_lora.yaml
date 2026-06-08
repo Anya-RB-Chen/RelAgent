@@ -1,0 +1,29 @@
+base_model: meta-llama/Llama-3.1-8B-Instruct
+train_file: ../data/sft/rel_sft_train.json
+validation_file: ../data/sft/rel_sft_val.json
+output_dir: outputs/checkpoints/MolAgent-REL-Llama-3.1-8B-Instruct-SFT
+hub_model_id: Anya-RB-Chen/MolAgent-REL-Llama-3.1-8B-Instruct-SFT
+
+max_seq_length: 4096
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 1.0e-4
+num_train_epochs: 3
+warmup_ratio: 0.03
+logging_steps: 10
+save_steps: 200
+eval_steps: 200
+bf16: true
+
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj

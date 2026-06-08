@@ -5,11 +5,11 @@ or run end-to-end on a single (SMILES, caption) with vLLM.
 
 Usage:
   # End-to-end: one molecule, output full graph (requires vLLM + GPU):
-  python run_baseline.py --run_e2e --smiles "CC1=CC=CC=C1" --caption "Benzene ring" --model meta-llama/Llama-3.2-1B-Instruct
+  python run_baseline.py --run_e2e --smiles "c1ccccc1" --caption "Benzene ring" --model meta-llama/Llama-3.1-8B-Instruct
 
   # Evaluate with precomputed EE and REL outputs (e.g. from batch LLM runs):
   python run_baseline.py --test_data data/molground/molground_test.json \\
-    --ee_outputs path/to/ee_outputs.json --rel_outputs path/to/rel_outputs.json \\
+    --rel_outputs path/to/rel_outputs.json \\
     --output_dir outputs/run1 --policy majority_voting
 
   # Optionally use MolGenie ontology for relationship context (if you have the pickles):
@@ -27,7 +27,8 @@ import sys
 # Ensure relagent is importable from project root
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from relagent.config import DEFAULT_TEST_PATH, MOLGROUND_DIR, MOLONTO_CACHE_DIR, OUTPUT_DIR
+from relagent.config import DEFAULT_TEST_PATH, MOLONTO_CACHE_DIR, OUTPUT_DIR
+from relagent.config import MOLGENIE_DIR
 from relagent.pipeline import (
     load_test_data,
     load_ee_outputs,
@@ -37,6 +38,7 @@ from relagent.pipeline import (
     parse_predictions,
     run_end_to_end,
 )
+from relagent.selection import SELECTION_POLICIES
 from relagent.evaluation import evaluate
 from relagent.run_recorder import (
     start_run,
@@ -54,24 +56,32 @@ def main():
     ap.add_argument("--run_e2e", action="store_true", help="Run end-to-end: input SMILES + caption, output graph (uses vLLM)")
     ap.add_argument("--smiles", default=None, help="SMILES string (required for --run_e2e)")
     ap.add_argument("--caption", default=None, help="Caption string (required for --run_e2e)")
-    ap.add_argument("--model", default="meta-llama/Llama-3.2-1B-Instruct", help="vLLM model for both EE and REL (used if --ee_model/--rel_model not set)")
+    ap.add_argument("--model", default="meta-llama/Llama-3.1-8B-Instruct", help="vLLM model for both EE and REL (used if --ee_model/--rel_model not set)")
     ap.add_argument("--ee_model", default=None, help="Separate vLLM model for Entity Extraction (overrides --model for EE)")
     ap.add_argument("--rel_model", default=None, help="Separate vLLM model for Relationship Reasoning (overrides --model for REL)")
-    ap.add_argument("--n_ee_samples", type=int, default=1, help="Number of EE samples for --run_e2e (Best-of-N)")
-    ap.add_argument("--e2e_policy", default="first", choices=["first", "majority_voting", "random"],
+    ap.add_argument("--n_ee_samples", type=int, default=16, help="Number of EE samples for --run_e2e (Best-of-N)")
+    ap.add_argument("--e2e_policy", default="verifier_score", choices=SELECTION_POLICIES,
                     help="REL selection policy for --run_e2e")
     ap.add_argument("--e2e_out", default=None, help="Write output graph JSON to this path (--run_e2e)")
     ap.add_argument("--test_data", default=DEFAULT_TEST_PATH, help="Path to molground test JSON")
     ap.add_argument("--ee_outputs", default=None, help="Path to EE outputs JSON (id, outputs list)")
     ap.add_argument("--rel_outputs", default=None, help="Path to REL outputs JSON (id, entities, relationships, outputs)")
     ap.add_argument("--output_dir", default=OUTPUT_DIR, help="Directory to write selected outputs and metrics")
-    ap.add_argument("--policy", default="first", choices=["first", "majority_voting", "random"],
+    ap.add_argument("--policy", default="verifier_score", choices=SELECTION_POLICIES,
                     help="Selection policy for REL outputs")
-    ap.add_argument("--molgenie_dir", default=None,
+    ap.add_argument("--molgenie_dir", default=MOLGENIE_DIR,
                     help="Optional: dir with molgenie_all_mols.pkl and molgenie_all_nodes_dict.pkl")
+    ap.add_argument("--molonto_cache_dir", default=MOLONTO_CACHE_DIR,
+                    help="Directory for MolSubOnto cache artifacts")
+    ap.add_argument("--e2e_sample_id", default=None,
+                    help="Optional cache key for --run_e2e (default: derived from SMILES hash)")
     ap.add_argument("--build_prompts_only", action="store_true",
                     help="Only build REL prompts from EE outputs and save; do not evaluate")
     ap.add_argument("--prompts_out", default=None, help="When --build_prompts_only, save prompts to this path")
+    ap.add_argument("--dynamic_sparql", action="store_true",
+                    help="Use template-instantiated per-pair SPARQL for V_REL when MolGenie ontology is available")
+    ap.add_argument("--verifier_log_out", default=None,
+                    help="Optional path for verifier diagnostics from --build_prompts_only")
     args = ap.parse_args()
 
     if args.run_e2e:
@@ -96,6 +106,9 @@ def main():
                 n_ee_samples=args.n_ee_samples,
                 rel_selection_policy=args.e2e_policy,
                 molgenie_dir=args.molgenie_dir,
+                molonto_cache_dir=args.molonto_cache_dir,
+                sample_id=args.e2e_sample_id,
+                dynamic_sparql=args.dynamic_sparql,
             )
             if graph is None:
                 fail_run(out_dir, "Pipeline did not produce a graph (e.g. no valid EE/localization).")
@@ -127,18 +140,40 @@ def main():
         prompts_data = ee_to_rel_prompts(
             test_data,
             ee_outputs,
-            molgenie_dir=args.molgenie_dir or os.path.join(os.path.dirname(args.test_data), "..", "molgenie"),
-            molonto_cache_dir=os.path.join(os.path.dirname(args.test_data), "..", "molonto"),
+            molgenie_dir=args.molgenie_dir,
+            molonto_cache_dir=args.molonto_cache_dir,
+            dynamic_sparql=args.dynamic_sparql,
         )
         os.makedirs(os.path.dirname(os.path.abspath(prompts_path)) or ".", exist_ok=True)
-        to_save = [
-            {"id": p["id"], "num_prompts": len(p["prompts_list"]), "prompts": [x for x in p["prompts_list"] if x]}
-            for p in prompts_data
-        ]
+        to_save = []
+        for p in prompts_data:
+            prompts_list = p.get("prompts_list", [])
+            valid_indices = [i for i, value in enumerate(prompts_list) if value]
+            to_save.append(
+                {
+                    "id": p["id"],
+                    "num_candidates": len(prompts_list),
+                    "num_valid_prompts": len(valid_indices),
+                    "valid_prompt_indices": valid_indices,
+                    "prompts": prompts_list,
+                }
+            )
         with open(prompts_path, "w") as f:
             json.dump(to_save, f, indent=2)
         outputs = [record_output(out_dir, os.path.basename(prompts_path), "REL prompts per sample")]
-        finish_run(out_dir, {"prompts_path": prompts_path, "num_samples": len(to_save)}, outputs)
+        verifier_path = args.verifier_log_out or os.path.join(out_dir, ARTIFACTS["verifier_diagnostics"])
+        verifier_logs = [
+            {
+                "id": p["id"],
+                "verifier_scores": p.get("verifier_scores", []),
+                "verifier_details": p.get("verifier_details", []),
+            }
+            for p in prompts_data
+        ]
+        with open(verifier_path, "w") as f:
+            json.dump(verifier_logs, f, indent=2)
+        outputs.append(record_output(out_dir, os.path.basename(verifier_path), "V_LOC/V_REL verifier diagnostics"))
+        finish_run(out_dir, {"prompts_path": prompts_path, "verifier_log_path": verifier_path, "num_samples": len(to_save)}, outputs)
         print(f"Prompts saved: {prompts_path}\nRun summary: {os.path.join(out_dir, RUN_SUMMARY_FILENAME)}")
         return
 

@@ -3,11 +3,15 @@ End-to-end pipeline: EE outputs -> localization -> relationship context -> REL p
 REL outputs -> selection -> parsed predictions.
 """
 import json
+import hashlib
 import os
 from tqdm import tqdm
 
+from relagent.config import MOLGENIE_DIR, MOLONTO_CACHE_DIR
 from relagent.util import parse_ee_output, parse_rel_output
 from relagent.template import EE_TEMPLATE, REL_TEMPLATE
+from relagent.selection import select_many, select_one
+from relagent.verifiers import verify_localization, verify_relationships, verifier_score
 
 
 def load_test_data(path: str) -> list:
@@ -38,11 +42,21 @@ def _load_molgenie(molgenie_dir: str):
         return None, None
     try:
         import pickle
-        all_mols = pickle.load(open(pkl_mols, "rb"))
-        all_nodes_dict = pickle.load(open(pkl_nodes, "rb"))
+        with open(pkl_mols, "rb") as f:
+            all_mols = pickle.load(f)
+        with open(pkl_nodes, "rb") as f:
+            all_nodes_dict = pickle.load(f)
         return all_mols, all_nodes_dict
     except Exception:
         return None, None
+
+
+def _resolve_sample_cache_key(smiles: str, sample_id: str = None) -> str:
+    """Use a deterministic cache key so different molecules cannot collide."""
+    if sample_id:
+        return sample_id
+    digest = hashlib.sha256(smiles.encode("utf-8")).hexdigest()[:16]
+    return f"e2e_{digest}"
 
 
 def ee_to_rel_prompts(
@@ -51,6 +65,7 @@ def ee_to_rel_prompts(
     rel_template: str = None,
     molgenie_dir: str = None,
     molonto_cache_dir: str = None,
+    dynamic_sparql: bool = False,
 ) -> list:
     """
     From test_data and ee_outputs, run localization and build relationship context for each
@@ -58,12 +73,11 @@ def ee_to_rel_prompts(
     {id, entities_list, relationships_list, prompts_list} so that prompts_list[i] corresponds
     to entities_list[i] and relationships_list[i].
     """
-    from relagent.localizer import localize_entities
-    from relagent.ontology import build_relationship_context, load_or_build_ontology
+    from relagent.ontology import load_or_build_ontology
 
     rel_template = rel_template or REL_TEMPLATE
-    molonto_cache_dir = molonto_cache_dir or "data/molonto"
-    all_mols, all_nodes_dict = _load_molgenie(molgenie_dir or "data/molgenie")
+    molonto_cache_dir = molonto_cache_dir or MOLONTO_CACHE_DIR
+    all_mols, all_nodes_dict = _load_molgenie(molgenie_dir or MOLGENIE_DIR)
     ee_by_id = {x["id"]: x for x in ee_outputs}
 
     result = []
@@ -83,27 +97,49 @@ def ee_to_rel_prompts(
 
         entities_list = []
         relationships_list = []
+        verifier_details = []
         relationships_dict = None
+        molonto_instance = None
         if all_mols is not None and all_nodes_dict is not None:
-            _, _, relationships_dict = load_or_build_ontology(
-                smiles, sample_id, molonto_cache_dir, all_mols, all_nodes_dict
+            molonto_instance, _, relationships_dict = load_or_build_ontology(
+                smiles, sample_id, molonto_cache_dir, all_mols, all_nodes_dict,
+                return_instance=dynamic_sparql,
             )
 
         for ee_cand in ee_candidates:
             if ee_cand is None:
                 entities_list.append(None)
                 relationships_list.append(None)
+                verifier_details.append({"v_loc": {"score": 0.0, "rejected": [{"reason": "parse_failed"}]}, "v_rel": None, "combined_score": 0.0})
                 continue
-            entities = localize_entities(smiles, ee_cand)
+            v_loc = verify_localization(smiles, caption, ee_cand)
+            entities = v_loc.entities
             entities_list.append(entities)
-            ctx = build_relationship_context(
-                smiles, entities, relationships_dict=relationships_dict
+            if not entities:
+                relationships_list.append("")
+                verifier_details.append({"v_loc": v_loc.to_dict(), "v_rel": None, "combined_score": 0.0})
+                continue
+            v_rel = verify_relationships(
+                smiles,
+                entities,
+                relationships_dict=relationships_dict,
+                molonto_instance=molonto_instance,
+                dynamic_query=dynamic_sparql,
             )
+            ctx = v_rel.context
             relationships_list.append(ctx)
+            verifier_details.append({
+                "v_loc": v_loc.to_dict(),
+                "v_rel": v_rel.to_dict(),
+                "combined_score": verifier_score(v_loc, v_rel),
+            })
 
         prompts_list = []
         for n, (entities, rel_ctx) in enumerate(zip(entities_list, relationships_list)):
             if entities is None or rel_ctx is None:
+                prompts_list.append(None)
+                continue
+            if not entities:
                 prompts_list.append(None)
                 continue
             entities_str = json.dumps(entities, indent=4)
@@ -120,6 +156,8 @@ def ee_to_rel_prompts(
             "entities_list": entities_list,
             "relationships_list": relationships_list,
             "prompts_list": prompts_list,
+            "verifier_details": verifier_details,
+            "verifier_scores": [item.get("combined_score", 0.0) for item in verifier_details],
         })
     return result
 
@@ -129,29 +167,7 @@ def select_outputs(rel_outputs: list, policy: str = "first") -> list:
     Select one output per sample from REL outputs. policy: first, majority_voting, random.
     Returns list of {id, output: str}.
     """
-    selected = []
-    for rec in rel_outputs:
-        sample_id = rec["id"]
-        outputs = rec.get("outputs") or []
-        if not outputs:
-            selected.append({"id": sample_id, "output": None})
-            continue
-        if policy == "first":
-            out = next((o for o in outputs if o), None) or outputs[0]
-        elif policy == "majority_voting":
-            out_count = {}
-            for o in outputs:
-                if o not in out_count:
-                    out_count[o] = 0
-                out_count[o] += 1
-            out = max(out_count, key=out_count.get)
-        elif policy == "random":
-            import random
-            out = random.choice([o for o in outputs if o]) or outputs[0]
-        else:
-            out = outputs[0]
-        selected.append({"id": sample_id, "output": out})
-    return selected
+    return select_many(rel_outputs, policy=policy)
 
 
 def parse_predictions(selected: list) -> list:
@@ -200,7 +216,8 @@ def run_end_to_end(
     rel_selection_policy: str = "first",
     molgenie_dir: str = None,
     molonto_cache_dir: str = None,
-    sample_id: str = "e2e",
+    sample_id: str = None,
+    dynamic_sparql: bool = False,
 ) -> dict:
     """
     Run the full pipeline on a single input (SMILES, caption) and return the predicted graph.
@@ -212,16 +229,15 @@ def run_end_to_end(
         llm_ee: Optional separate RelAgentLLM instance for Entity Extraction. If None, uses `llm`.
         llm_rel: Optional separate RelAgentLLM instance for Relationship Reasoning. If None, uses `llm` or `llm_ee`.
         n_ee_samples: Number of EE samples (Best-of-N); one REL run per valid EE candidate.
-        rel_selection_policy: How to pick final graph among REL outputs: first, majority_voting, random.
+        rel_selection_policy: How to pick final graph among REL outputs. See selection.SELECTION_POLICIES.
         molgenie_dir: Optional path to MolGenie pickles for ontology context.
         molonto_cache_dir: Optional cache dir for ontology artifacts.
-        sample_id: Optional id for ontology cache keys.
+        sample_id: Optional id for ontology cache keys. If omitted, derived from SMILES hash.
 
     Returns:
         Graph dict with keys "substructures" and "relationships", or None if pipeline failed.
     """
-    from relagent.localizer import localize_entities
-    from relagent.ontology import build_relationship_context, load_or_build_ontology
+    from relagent.ontology import load_or_build_ontology
     from relagent.util import parse_rel_output
 
     # Resolve LLM instances: llm_ee and llm_rel take precedence
@@ -233,12 +249,15 @@ def run_end_to_end(
     if llm_ee is None:
         raise ValueError("Either llm or llm_ee must be provided")
 
-    molonto_cache_dir = molonto_cache_dir or "data/molonto"
-    all_mols, all_nodes_dict = _load_molgenie(molgenie_dir or "data/molgenie")
+    sample_id = _resolve_sample_cache_key(smiles, sample_id=sample_id)
+    molonto_cache_dir = molonto_cache_dir or MOLONTO_CACHE_DIR
+    all_mols, all_nodes_dict = _load_molgenie(molgenie_dir or MOLGENIE_DIR)
     relationships_dict = None
+    molonto_instance = None
     if all_mols is not None and all_nodes_dict is not None:
-        _, _, relationships_dict = load_or_build_ontology(
-            smiles, sample_id, molonto_cache_dir, all_mols, all_nodes_dict
+        molonto_instance, _, relationships_dict = load_or_build_ontology(
+            smiles, sample_id, molonto_cache_dir, all_mols, all_nodes_dict,
+            return_instance=dynamic_sparql,
         )
 
     # 1) Entity Extraction
@@ -249,13 +268,22 @@ def run_end_to_end(
     entities_list = []
     relationships_list = []
     prompts_list = []
+    verifier_details = []
     for ee_cand in ee_candidates:
         if ee_cand is None:
             continue
-        entities = localize_entities(smiles, ee_cand)
-        if not entities or all(e.get("indices") is None or e.get("indices") == [] for e in entities):
+        v_loc = verify_localization(smiles, caption, ee_cand)
+        entities = v_loc.entities
+        if not entities:
             continue
-        ctx = build_relationship_context(smiles, entities, relationships_dict=relationships_dict)
+        v_rel = verify_relationships(
+            smiles,
+            entities,
+            relationships_dict=relationships_dict,
+            molonto_instance=molonto_instance,
+            dynamic_query=dynamic_sparql,
+        )
+        ctx = v_rel.context
         entities_str = json.dumps(entities, indent=4)
         prompt = REL_TEMPLATE.format(
             smiles=smiles,
@@ -266,6 +294,11 @@ def run_end_to_end(
         entities_list.append(entities)
         relationships_list.append(ctx)
         prompts_list.append(prompt)
+        verifier_details.append({
+            "v_loc": v_loc.to_dict(),
+            "v_rel": v_rel.to_dict(),
+            "combined_score": verifier_score(v_loc, v_rel),
+        })
 
     if not prompts_list:
         return None
@@ -274,18 +307,15 @@ def run_end_to_end(
     rel_outputs = llm_rel.generate_rel(prompts_list, use_tqdm=len(prompts_list) > 1)
 
     # 4) Select one output
-    if rel_selection_policy == "first":
-        chosen = rel_outputs[0]
-    elif rel_selection_policy == "majority_voting":
-        out_count = {}
-        for o in rel_outputs:
-            out_count[o] = out_count.get(o, 0) + 1
-        chosen = max(out_count, key=out_count.get)
-    elif rel_selection_policy == "random":
-        import random
-        chosen = random.choice(rel_outputs)
-    else:
-        chosen = rel_outputs[0]
+    selection_record = {
+        "id": sample_id,
+        "outputs": rel_outputs,
+        "entities_list": entities_list,
+        "relationships_list": relationships_list,
+        "verifier_details": verifier_details,
+        "verifier_scores": [item.get("combined_score", 0.0) for item in verifier_details],
+    }
+    chosen = select_one(selection_record, policy=rel_selection_policy)
 
     # 5) Parse to graph
     graph = parse_rel_output(chosen)
