@@ -1,55 +1,54 @@
 # RelAgent
 
-RelAgent is a standalone repository for molecular relationship grounding from `(SMILES, caption)` to an instance-level graph.
+RelAgent is a research-grade pipeline for **molecular relationship grounding**: given `(SMILES, caption)`, it predicts an instance-level grounded relation graph.
 
-## Method Summary
+---
 
-```mermaid
-flowchart LR
-  inputData[SMILESAndCaption] --> eeAgent[EntityExtractor]
-  eeAgent --> bonPool[BoNCandidates]
-  bonPool --> vLoc[VerifierLoc]
-  vLoc --> vRel[VerifierRel]
-  vRel --> relAgent[RelationshipReasoner]
-  relAgent --> selector[OutputSelector]
-  selector --> outputGraph[GroundedGraph]
-```
+## Overview
 
-Paper symbols and released implementation mapping:
+![RelAgent Pipeline](figure/relagent.png)
 
-- `V_LOC` (paper formalism): verifier over localized candidates.
-- `V_LOC` (released code): semantic mention check + RDKit validity + RDKit localization filter/scoring in `relagent/verifiers.py`.
-- `V_REL` (paper formalism): verifier over relation candidates.
-- `V_REL` (released code): relationship-context coverage scorer built from ontology/RDKit evidence in `relagent/verifiers.py`.
+RelAgent combines:
 
-Released default selector is `verifier_score` (combined verifier signal). Ablation/debug selectors (`first`, `majority_voting`, `random`) are retained.
+- **Entity Extraction (EE)** from captions
+- **Localization verification (`V_LOC`)** with semantic + RDKit checks
+- **Relationship evidence verification (`V_REL`)** via ontology/RDKit context
+- **Best-of-N selection** for robust final graph prediction
+
+Released default selector is `verifier_score`; ablation/debug selectors (`first`, `majority_voting`, `random`) are also supported.
+
+---
 
 ## Installation
 
-Core install (evaluation, prompt building, tests):
+Core dependencies (evaluation, prompt building, testing):
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Optional installs:
+Optional stacks:
 
 ```bash
 pip install -r requirements-inference.txt   # vLLM inference
-pip install -r requirements-train.txt       # LoRA training
+pip install -r requirements-train.txt       # LoRA/SFT training
 ```
 
-## Prerequisites For Model Inference
+---
 
-- Hugging Face account with access to Llama 3.1 models.
-- For checkpoint-based inference, expected model IDs:
+## Model Access
+
+- A Hugging Face account with access to Llama 3.1 models is required for full inference/training.
+- Expected checkpoint IDs:
   - `Anya-RB-Chen/MolAgent-EE-Llama-3.1-8B-Instruct-SFT`
   - `Anya-RB-Chen/MolAgent-REL-Llama-3.1-8B-Instruct-SFT`
-- If those IDs are not yet published, pass local model paths with `--ee_model` and `--rel_model`.
+- If those are unavailable, pass local model paths via `--ee_model` / `--rel_model`.
+
+---
 
 ## Quick Start
 
-Run end-to-end (BoN default path):
+### End-to-end inference
 
 ```bash
 python run_baseline.py --run_e2e \
@@ -61,7 +60,7 @@ python run_baseline.py --run_e2e \
   --e2e_out outputs/example/graph.json
 ```
 
-Use dedicated EE/REL checkpoints:
+### Checkpoint-based EE/REL split
 
 ```bash
 python run_baseline.py --run_e2e \
@@ -71,7 +70,9 @@ python run_baseline.py --run_e2e \
   --rel_model Anya-RB-Chen/MolAgent-REL-Llama-3.1-8B-Instruct-SFT
 ```
 
-## Prompt Building (BoN-Slot Aligned)
+---
+
+## Prompt Building (BoN Slot Aligned)
 
 ```bash
 python run_baseline.py \
@@ -82,9 +83,12 @@ python run_baseline.py \
   --verifier_log_out outputs/verifier_diagnostics.json
 ```
 
-`prompts.json` preserves BoN candidate slots (including `null` prompts) and includes `valid_prompt_indices` so REL outputs can be mapped back without index drift.
+`prompts.json` preserves candidate slots (`null` included) and records `valid_prompt_indices` for exact BoN alignment.
 
-Use `--dynamic_sparql` for per-pair template-instantiated SPARQL. Default behavior uses cached relationship dictionaries for speed and falls back to RDKit topology when ontology resources are unavailable.
+Use `--dynamic_sparql` to force per-pair template-instantiated SPARQL.  
+Default behavior uses cached relationship dictionaries for speed with RDKit fallback.
+
+---
 
 ## Evaluation
 
@@ -96,33 +100,31 @@ python run_baseline.py \
   --policy verifier_score
 ```
 
-Selection policies:
+Available policies:
 
 ```text
 first, majority_voting, random, verifier_score, most_relation_retrieved,
 least_failed_localization, longest_relationship_pairs, similarity_based
 ```
 
-Note: `similarity_based` requires external `similarity_scores` metadata in `rel_outputs`; otherwise it falls back to verifier-driven ranking.
+`similarity_based` expects external `similarity_scores` metadata; otherwise it falls back to verifier-driven ranking.
 
-## Training
+---
 
-Put SFT files in `data/sft/`:
+## Training (LoRA/SFT)
+
+Place SFT files in `data/sft/`:
 
 - `ee_sft_train.json`, `ee_sft_val.json`
 - `rel_sft_train.json`, `rel_sft_val.json`
 
 Each file is a JSON list of `{instruction, input, output}` records.
 
-Train EE:
-
 ```bash
+# EE
 python scripts/train_sft.py --config configs/train_ee_llama31_8b_lora.yaml --seed 42
-```
 
-Train REL:
-
-```bash
+# REL
 python scripts/train_sft.py --config configs/train_rel_llama31_8b_lora.yaml --seed 42
 ```
 
@@ -132,9 +134,11 @@ Push adapter checkpoints:
 python scripts/train_sft.py --config configs/train_ee_llama31_8b_lora.yaml --push_to_hub
 ```
 
-## Data And Paths
+---
 
-- Included example/test data: `data/molground/molground_test.json`.
+## Data And Runtime Paths
+
+- Included sample/test file: `data/molground/molground_test.json`
 - Optional ontology resources:
   - `data/molgenie/molgenie_all_mols.pkl`
   - `data/molgenie/molgenie_all_nodes_dict.pkl`
@@ -142,32 +146,38 @@ python scripts/train_sft.py --config configs/train_ee_llama31_8b_lora.yaml --pus
   - `RELAGENT_DATA_DIR`
   - `RELAGENT_OUTPUT_DIR`
 
-## Testing
+---
+
+## Quality Checks
 
 ```bash
 pytest tests/
 ```
 
-Synthetic smoke test:
+Synthetic smoke run:
 
 ```bash
 python scripts/generate_synthetic_outputs.py --max_samples 10 --out_dir outputs/synthetic
 python run_baseline.py --test_data data/molground/molground_test.json --rel_outputs outputs/synthetic/rel_outputs.json --output_dir outputs/synthetic/run
 ```
 
-## Repository Layout
+---
+
+## Repository Structure
 
 ```text
-run_baseline.py              CLI for e2e, prompt building, and evaluation
+run_baseline.py              CLI for e2e, prompt building, evaluation
 relagent/verifiers.py        V_LOC and V_REL implementations
-relagent/selection.py        Best-of-N and ablation selection policies
+relagent/selection.py        BoN and ablation selectors
 relagent/pipeline.py         EE -> verifier -> REL orchestration
-relagent/ontology.py         MolSubOnto context building
+relagent/ontology.py         MolSubOnto context construction
 relagent/MolSubOnto.py       RDF graph and SPARQL helpers
 scripts/train_sft.py         LoRA SFT entrypoint
 configs/                     Training configs
 tests/                       Regression tests
 ```
+
+---
 
 ## Citation
 
